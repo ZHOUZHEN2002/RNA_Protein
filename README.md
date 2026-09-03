@@ -4,8 +4,8 @@ This repository contains the source code and tutorials for a multimodal
 foundation model trained on jointly measured single-cell RNA and cell-surface
 protein profiles. The model combines transcriptomic representations, protein
 representations, and cross-modal objectives for downstream tasks including
-protein prediction, cell-type annotation, multi-omics integration, batch
-correction, and cell–cell communication analysis.
+cell-type annotation, batch
+correction, and subcellular embedding.
 
 Large datasets, trained checkpoints, and generated analysis artifacts are kept
 outside Git so that the repository remains lightweight and reproducible.
@@ -38,52 +38,8 @@ FlashAttention-2 is optional but recommended for accelerated training. Follow
 the installation guidance in the
 [official FlashAttention repository](https://github.com/Dao-AILab/flash-attention).
 
-## Data
 
-All datasets used for pre-training can be explored and downloaded from the
-[scT&P-4M data portal](https://sctp4m.aigenomicsyulab.com).
-
-The downstream tutorials use the following public datasets:
-
-- [Seurat v4 PBMC CITE-seq, GEO GSE164378](https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi?acc=GSE164378)
-- [Sanger COVID-19 PBMC data](https://covid19.cog.sanger.ac.uk/submissions/release2/vento_pbmc_processed.h5ad)
-- [10x Genomics 5k PBMC CITE-seq](https://cf.10xgenomics.com/samples/cell-exp/3.0.2/5k_pbmc_protein_v3/5k_pbmc_protein_v3_filtered_feature_bc_matrix.h5)
-- [scvi-tools PBMC dataset](https://docs.scvi-tools.org/en/stable/api/reference/scvi.data.pbmc_dataset.html)
-
-Prepared tutorial files and task outputs are available separately:
-
-- [Protein prediction files](https://drive.google.com/drive/folders/1vT4mYzU5IPYFrD_rWtksK2DVdn9nsnQH?usp=drive_link)
-- [Cell-type annotation files](https://drive.google.com/drive/folders/1Gn7S4ERAJybhn28XMIDRhAtsRVo8cG65?usp=drive_link)
-- [Multi-omics integration files](https://drive.google.com/drive/folders/1EUjRZqNOFYNwBpGZoAGeyccqk3couReK?usp=drive_link)
-- [Batch-correction files](https://drive.google.com/drive/folders/1D05clgX57ISVdUozEz-HiQu5t5kEuNpW?usp=drive_link)
-- [Cell–cell communication files](https://drive.google.com/drive/folders/1wV8zkBePlZiPpAlAx_xssUkmWYpCzhuT?usp=drive_link)
-
-## Pre-trained models
-
-| Model | Description | Download |
-|---|---|---|
-| Base model | Pre-trained on the complete human and mouse collection | [Google Drive](https://drive.google.com/drive/folders/1NE_MJQw6BliExH0l5OcpoJWe3MSJSgin?usp=drive_link) |
-| PBMC model | Pre-trained specifically on PBMC data | [Google Drive](https://drive.google.com/drive/folders/1qwQlmT2kg2-o9qwuVlNRVUzAVuwZtUXx?usp=drive_link) |
-
-Pass the downloaded directory to the relevant script with `--load_model`.
-Model directories are expected to contain the checkpoint, `args.json`, and
-`vocab.json` described by the tutorial.
-
-## Token dictionaries and prior knowledge
-
-The `token_dict/` directory contains:
-
-- `human_mouse_align.pickle`: human–mouse gene mapping.
-- `csp_align_dict.pickle`: standardized surface-protein name mapping.
-- `csp_token_dict.pickle`: vocabulary for the surface-protein token space.
-- `vocab.json`: gene-symbol vocabulary derived from scGPT.
-
-Processed prior-knowledge matrices are available separately:
-
-- [Human gene prior knowledge](https://drive.google.com/file/d/1gnrq4UDhlBM9Hf8heo--RH7exwP7IUB0/view?usp=drive_link)
-- [Mouse gene prior knowledge](https://drive.google.com/file/d/18Sm69KL_LX8fOdDrMtFZE2hkuDZDhPS-/view?usp=drive_link)
-
-Place the downloaded matrices at
+Place the required human and mouse prior-knowledge matrices at
 `prior_knowledge/final_human_prior_knwo.npy` and
 `prior_knowledge/final_mouse_prior_knwo.npy`, respectively.
 
@@ -220,8 +176,8 @@ change token dimensions, attention masks, or output-head dimensions.
 
 ### Options
 
-The pre-training script and all five downstream entry points accept the same
-options (underscore aliases are also accepted):
+The pre-training script and all four remaining downstream entry points accept
+the same options (underscore aliases are also accepted):
 
 | Option | Default | Meaning |
 |---|---:|---|
@@ -269,22 +225,22 @@ For downstream fine-tuning, append the same option to the task's normal
 command. For example:
 
 ```bash
-python downstream_tasks/cell_surface_protein_prediction/finetune.py \
-  --mode train \
-  --species human \
-  --rna_file /path/to/rna.h5ad \
-  --adt_file /path/to/protein.h5ad \
+python downstream_tasks/cell_type_annotation/finetune.py \
+  --train_gene_file /path/to/train_rna.h5ad \
+  --train_protein_file /path/to/train_protein.h5ad \
+  --test_gene_file /path/to/test_rna.h5ad \
+  --test_protein_file /path/to/test_protein.h5ad \
   --load_model /path/to/checkpoint_directory \
-  --save_dir results/protein_prediction_with_location \
+  --save_dir results/cell_type_with_location \
   --subcellular-location-file /path/to/complete_subcellular_locations.tsv
 ```
 
-The same flags work for cell-type annotation, multi-omics integration,
-batch correction, and cell-cell communication. Batch correction has no ADT
-model and therefore attaches only applicable gene annotations; the other
-four downstream scripts attach both gene and protein annotations when both
-are present. If an annotation file lacks one requested modality, that
-modality keeps its original embedding.
+The same flags work for multi-omics integration, batch correction, and
+cell-cell communication. Batch correction has no ADT model and therefore
+attaches only applicable gene annotations; the other three downstream scripts
+attach both gene and protein annotations when both are present. If an
+annotation file lacks one requested modality, that modality keeps its original
+embedding.
 
 ### Checkpoint sidecars
 
@@ -337,7 +293,7 @@ torchrun --nproc_per_node=4 --master_port=29512 pretrain/torchrun.py \
 
 The pre-training entry point accepts both `--load-model`/`--load_model` and
 `--save-dir`/`--save_dir`. It rejects unknown options; select visible devices
-with `CUDA_VISIBLE_DEVICES` as above rather than a `--gpu` argument. The five
+with `CUDA_VISIBLE_DEVICES` as above rather than a `--gpu` argument. The four
 downstream scripts continue to use their existing `--load_model` and
 `--save_dir` options.
 
@@ -370,12 +326,9 @@ Reusing an output directory with incompatible location metadata is rejected;
 use a fresh directory when enabling, disabling, or changing annotations.
 
 ## Downstream tutorials
-
-- [Cell-surface protein prediction](downstream_tasks/cell_surface_protein_prediction)
 - [Cell-type annotation](downstream_tasks/cell_type_annotation)
-- [Multi-omics integration](downstream_tasks/multiomics_integrate)
 - [Batch correction](downstream_tasks/batch_correct)
-- [Cell–cell communication](downstream_tasks/cell_cell_communication)
+
 
 Each tutorial lists the required external files and example commands. Notebook
 outputs are intentionally cleared from this source release.
