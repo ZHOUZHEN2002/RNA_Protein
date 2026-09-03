@@ -1,6 +1,7 @@
 from rna_model import TransformerModel, AdversarialDiscriminator
 from protein_model import BLIP_Pretrain,masked_mse_loss, quantile_loss
 
+import argparse
 import numpy as np,pandas as pd,anndata as ad,pickle as pkl,muon as mu,scgpt as scg,scanpy as sc
 import os,json,sys,time,random,warnings,torch,scipy
 import scipy.sparse as sp
@@ -29,9 +30,96 @@ HUMAN_DATA_DIR = PROJECT_ROOT / "rna_protein" / "human"
 MOUSE_DATA_DIR = PROJECT_ROOT / "rna_protein" / "mouse"
 
 sys.path.insert(0, str(PROJECT_ROOT))
+from subcellular_location import (
+    add_subcellular_location_arguments,
+    checkpoint_contains_component,
+    configure_model_location_embeddings,
+    ensure_location_artifacts_absent,
+    load_component_state_dict,
+    resolve_location_annotation_file,
+    save_location_artifacts,
+)
+
 os.environ["KMP_WARNINGS"] = "off"
 warnings.filterwarnings('ignore')
-os.environ["CUDA_VISIBLE_DEVICES"] = "0,1,2,3"
+
+
+def parse_cli_args():
+    parser = argparse.ArgumentParser(
+        description="Pre-train the RNA-protein multimodal model."
+    )
+    parser.add_argument(
+        "--load-model",
+        "--load_model",
+        dest="load_model",
+        default=str(SCGPT_MODEL_DIR),
+        help="Directory containing model.pt or best_model.pt, args.json, and vocab.json.",
+    )
+    parser.add_argument(
+        "--save-dir",
+        "--save_dir",
+        dest="save_dir",
+        default=str(MODEL_OUTPUT_DIR),
+        help="Directory for checkpoints and their metadata.",
+    )
+    parser.add_argument(
+        "--local-rank",
+        "--local_rank",
+        dest="local_rank",
+        type=int,
+        help=argparse.SUPPRESS,
+    )
+    add_subcellular_location_arguments(parser)
+    return parser.parse_args()
+
+
+cli_args = parse_cli_args()
+
+
+def find_model_checkpoint(model_dir):
+    model_dir = Path(model_dir)
+    for filename in ("model.pt", "best_model.pt"):
+        preferred = model_dir / filename
+        if preferred.is_file():
+            return preferred
+    candidates = sorted(model_dir.glob("*.pt"))
+    if len(candidates) == 1:
+        return candidates[0]
+    if not candidates:
+        raise FileNotFoundError(f"No model checkpoint found in {model_dir}")
+    raise RuntimeError(
+        f"Multiple model checkpoints found in {model_dir}; "
+        "rename the intended file to model.pt"
+    )
+
+
+def write_json_artifact(path, payload):
+    path = Path(path)
+    if path.exists():
+        with path.open("r", encoding="utf-8") as handle:
+            existing = json.load(handle)
+        if existing != payload:
+            raise FileExistsError(
+                f"Refusing to overwrite incompatible metadata at {path}; "
+                "choose a different --save-dir"
+            )
+        return
+    path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+
+def save_model_metadata(output_directory, vocabulary, model_args):
+    output_directory = Path(output_directory)
+    token_to_index = {
+        str(token): int(index)
+        for token, index in sorted(
+            vocabulary.get_stoi().items(), key=lambda item: item[1]
+        )
+    }
+    write_json_artifact(output_directory / "args.json", model_args)
+    write_json_artifact(output_directory / "vocab.json", token_to_index)
 
 def read_json_file(file_path):
     with open(file_path, 'r', encoding='utf-8') as file:
@@ -109,7 +197,7 @@ def our_step_preporcess(adata, adata_protein, species):
     check_adata_x(adata)
     check_adata_x(adata_protein)
     rna_data_pre = preprocss_rna(adata, species=species)
-    adt_data_pre = preprocss_adt(adata_protein, species=species)
+    adt_data_pre = preprocss_adt(adata_protein)
     common_obs = rna_data_pre.obs_names.intersection(adt_data_pre.obs_names)
     rna_data_pre = rna_data_pre[common_obs]
     adt_data_pre = adt_data_pre[common_obs]
@@ -235,11 +323,13 @@ def train(model: nn.Module, loader: DataLoader) -> None:
         adt_values = batch_data["adt_values"].to(device)
         adt_data = torch.arange(0, adt_values.shape[1], device=adt_values.device).repeat(adt_values.shape[0], 1)
         with torch.cuda.amp.autocast(enabled=config.amp):
-            output_dict, transformer_out = model.module.rna_model(
+            output_dict, adt_outputs = model(
                 input_gene_ids,
                 input_values,
                 species_values,
-                src_key_padding_mask=src_key_padding_mask,
+                src_key_padding_mask,
+                adt_data,
+                adt_values,
                 batch_labels=None if INPUT_BATCH_LABELS or config.DSBN else None,
                 CLS=CLS,
                 CCE=CCE,
@@ -247,13 +337,14 @@ def train(model: nn.Module, loader: DataLoader) -> None:
                 ECS=ECS,
                 do_sample=do_sample_in_train,
             )
-            adt_embeddings, adt_to_out, adt_to_out_quantiles, adt_gene_atten, labels_adt_data, adt_mask = model.module.adt_model(
-                adt_data,
-                transformer_out,
-                src_key_padding_mask,
-                adt_values,
-                output_atten=False
-            )
+            (
+                adt_embeddings,
+                adt_to_out,
+                adt_to_out_quantiles,
+                adt_gene_atten,
+                labels_adt_data,
+                adt_mask,
+            ) = adt_outputs
             masked_positions = input_values.eq(mask_value)
             loss = 0.0
             metrics_to_log = {}
@@ -358,13 +449,50 @@ class CombinedModel(nn.Module):
         self.rna_model = main_model
         self.adt_model = sub_model
 
-    def forward(self, x):
-        pass
+    def forward(
+        self,
+        input_gene_ids,
+        input_values,
+        species_values,
+        src_key_padding_mask,
+        adt_data,
+        adt_values,
+        *,
+        batch_labels=None,
+        CLS=False,
+        CCE=False,
+        MVC=False,
+        ECS=False,
+        do_sample=False,
+        output_atten=False,
+    ):
+        """Run both branches through one call so DDP can synchronize gradients."""
+
+        output_dict, transformer_out = self.rna_model(
+            input_gene_ids,
+            input_values,
+            species_values,
+            src_key_padding_mask=src_key_padding_mask,
+            batch_labels=batch_labels,
+            CLS=CLS,
+            CCE=CCE,
+            MVC=MVC,
+            ECS=ECS,
+            do_sample=do_sample,
+        )
+        adt_outputs = self.adt_model(
+            adt_data,
+            transformer_out,
+            src_key_padding_mask,
+            adt_values,
+            output_atten=output_atten,
+        )
+        return output_dict, adt_outputs
 
 hyperparameter_defaults = dict(
     seed=0,
     do_train=True,
-    load_model=SCGPT_MODEL_DIR,
+    load_model=cli_args.load_model,
     mask_ratio=0.15,
     epochs=40,
     n_bins=51,
@@ -393,8 +521,8 @@ print(config)
 
 set_seed(config.seed)
 local_rank = int(os.environ['LOCAL_RANK'])
-is_master = local_rank == 0
 dist.init_process_group(backend='gloo')
+is_master = dist.get_rank() == 0
 torch.cuda.set_device(local_rank)
 device = torch.device("cuda", local_rank)
 world_size = torch.distributed.get_world_size()
@@ -442,6 +570,7 @@ embsize = config.layer_size
 d_hid = config.layer_size
 nlayers = config.nlayers
 nhead = config.nhead
+n_layers_cls = 3
 dropout = config.dropout
 
 log_interval = 100
@@ -471,16 +600,23 @@ if ADV and DAB:
     raise ValueError("ADV and DAB cannot be both True.")
 DAB_separate_optim = True if DAB > 1 else False
 
-save_dir = MODEL_OUTPUT_DIR
+save_dir = Path(cli_args.save_dir).expanduser().resolve()
+if config.load_model is not None:
+    source_model_dir = Path(config.load_model).expanduser().resolve()
+    if save_dir == source_model_dir:
+        raise ValueError(
+            "--save-dir must differ from --load-model so source checkpoint "
+            "artifacts are not overwritten"
+        )
 save_dir.mkdir(parents=True, exist_ok=True)
 print(f"save to {save_dir}")
 logger = scg.logger
 scg.utils.add_file_handler(logger, save_dir / "run.log")
 
 if config.load_model is not None:
-    model_dir = Path(config.load_model)
+    model_dir = Path(config.load_model).expanduser().resolve()
     model_config_file = model_dir / "args.json"
-    model_file = model_dir / "best_model.pt"
+    model_file = find_model_checkpoint(model_dir)
     vocab_file = model_dir / "vocab.json"
     vocab = GeneVocab.from_file(vocab_file)
     for s in special_tokens:
@@ -495,6 +631,19 @@ if config.load_model is not None:
     nlayers = model_configs["nlayers"]
     n_layers_cls = model_configs["n_layers_cls"]
 
+    if is_master:
+        save_model_metadata(
+            save_dir,
+            vocab,
+            {
+                "embsize": embsize,
+                "nheads": nhead,
+                "d_hid": d_hid,
+                "nlayers": nlayers,
+                "n_layers_cls": n_layers_cls,
+            },
+        )
+
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 ntokens = len(vocab)
 model = TransformerModel(
@@ -503,7 +652,7 @@ model = TransformerModel(
     nhead,
     d_hid,
     nlayers,
-    nlayers_cls=3,
+    nlayers_cls=n_layers_cls,
     n_cls=1 if CLS else 1,
     vocab=vocab,
     dropout=dropout,
@@ -524,29 +673,67 @@ model = TransformerModel(
     fast_transformer_backend=fast_transformer_backend,
     pre_norm=config.pre_norm,
 )
+adt_model = BLIP_Pretrain(num_tokens2=387, adt_max_seq_len=387)
+
+location_file = resolve_location_annotation_file(
+    cli_args.subcellular_location_file,
+    config.load_model,
+)
+if location_file is not None:
+    location_annotations, location_indices = configure_model_location_embeddings(
+        location_file,
+        gene_model=model,
+        gene_vocabulary=vocab,
+        protein_model=adt_model,
+        protein_vocabulary=csp_token_dict,
+        fusion_scale=cli_args.location_embedding_scale,
+        init_std=cli_args.location_init_std,
+        max_locations_per_feature=cli_args.max_locations_per_feature,
+    )
+else:
+    ensure_location_artifacts_absent(save_dir)
+
 if config.load_model is not None:
-    try:
-        rna_model_state_dict = {
-            k[len('module.rna_model.'):]: v for k, v in torch.load(model_file, map_location=device).items() if k.startswith('module.rna_model')
-        }
-        model.load_state_dict(rna_model_state_dict)
-        print(f"Loading all model params from {model_file}")
-    except:
-        model_dict = model.state_dict()
-        pretrained_dict = torch.load(model_file, map_location=device)
-        pretrained_dict = {
-            k: v for k, v in pretrained_dict.items() if k in model_dict and v.shape == model_dict[k].shape
-        }
-        for k, v in pretrained_dict.items():
-            print(f"Loading params {k} with shape {v.shape}")
-        model_dict.update(pretrained_dict)
-        model.load_state_dict(model_dict)
+    checkpoint = torch.load(model_file, map_location=device)
+    load_component_state_dict(
+        model,
+        checkpoint,
+        "rna_model",
+        allow_partial=True,
+        allow_legacy_location=cli_args.subcellular_location_file is not None,
+    )
+
+    if checkpoint_contains_component(checkpoint, "adt_model"):
+        load_component_state_dict(
+            adt_model,
+            checkpoint,
+            "adt_model",
+            allow_partial=True,
+            allow_legacy_location=cli_args.subcellular_location_file is not None,
+        )
+    else:
+        print("Checkpoint has no ADT component; initializing the ADT model from scratch")
+    print(f"Loaded model parameters from {model_file}")
+
+if location_file is not None and is_master:
+    save_location_artifacts(
+        location_annotations,
+        location_indices,
+        save_dir,
+        fusion_scale=cli_args.location_embedding_scale,
+        init_std=cli_args.location_init_std,
+    )
 
 pre_freeze_param_count = sum(dict((p.data_ptr(), p.numel()) for p in model.parameters() if p.requires_grad).values())
 for name, para in model.named_parameters():
     print("-"*20)
     print(f"name: {name}")
-    if config.freeze and "encoder" in name and "transformer_encoder" not in name:
+    if (
+        config.freeze
+        and "encoder" in name
+        and "transformer_encoder" not in name
+        and "location_embedding" not in name
+    ):
         print(f"freezing weights for: {name}")
         para.requires_grad = False
 post_freeze_param_count = sum(dict((p.data_ptr(), p.numel()) for p in model.parameters() if p.requires_grad).values())
@@ -554,16 +741,10 @@ print(f"Total Pre freeze Params {(pre_freeze_param_count )}")
 print(f"Total Post freeze Params {(post_freeze_param_count )}")
 print({"info/pre_freeze_param_count": pre_freeze_param_count, "info/post_freeze_param_count": post_freeze_param_count})
 print("Creating model")
-adt_model = BLIP_Pretrain(num_tokens2=387, adt_max_seq_len=387)
-
-#adt_model_state_dict = {
-#    k[len('module.adt_model.'):]: v for k, v in torch.load(model_file, map_location=device).items() if k.startswith('module.adt_model')
-#}
-#adt_model.load_state_dict(adt_model_state_dict)
 
 model = CombinedModel(model, adt_model)
 model.to(device)
-model = DDP(model, device_ids=[local_rank])
+model = DDP(model, device_ids=[local_rank], find_unused_parameters=True)
 
 if ADV:
     discriminator = AdversarialDiscriminator(d_model=embsize, n_cls=1).to(device)
@@ -658,8 +839,9 @@ for k in range(epochs):
             train(model, loader=train_loader)
             if save_model_count % 10 == 0:
                 name_without_ext = os.path.splitext(file_name)[0]
-                name = str(save_dir) + "/" + str(name_without_ext) + "_model.pt"
-                torch.save(model.state_dict(), name)
+                if is_master:
+                    name = save_dir / f"{name_without_ext}_model.pt"
+                    torch.save(model.state_dict(), name)
             scheduler.step()
             if DAB_separate_optim:
                 scheduler_dab.step()
@@ -734,11 +916,15 @@ for k in range(epochs):
             train(model, loader=train_loader)
             if save_model_count % 5 == 0:
                 name_without_ext = os.path.splitext(file_name)[0]
-                name = str(save_dir) + "/" + str(name_without_ext) + "_model.pt"
-                torch.save(model.state_dict(), name)
+                if is_master:
+                    name = save_dir / f"{name_without_ext}_model.pt"
+                    torch.save(model.state_dict(), name)
             scheduler.step()
             if DAB_separate_optim:
                 scheduler_dab.step()
             if ADV:
                 scheduler_D.step()
                 scheduler_E.step()
+
+    if config.do_train and is_master:
+        torch.save(model.state_dict(), save_dir / "model.pt")

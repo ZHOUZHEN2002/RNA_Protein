@@ -16,6 +16,8 @@ venv/
 *.log
 nohup.out
 *.partial.*
+subcellular_locations.tsv
+subcellular_location_manifest.json
 results/
 outputs/
 checkpoints/

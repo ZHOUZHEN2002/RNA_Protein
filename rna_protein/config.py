@@ -15,6 +15,7 @@ hyperparameter_defaults = dict(
     dataset_name="ms",
     do_train=True,
     load_model=str(PROJECT_ROOT / "pretrained_models" / "base_model"),
+    save_dir=str(PROJECT_ROOT / "results" / "pretraining"),
     mask_ratio=0.15,
     epochs=40,
     n_bins=51,
@@ -36,4 +37,8 @@ hyperparameter_defaults = dict(
     freeze=False,
     DSBN=False,
     use_mod=True,
+    subcellular_location_file=None,
+    location_embedding_scale=1.0,
+    location_init_std=0.0,
+    max_locations_per_feature=8,
 )

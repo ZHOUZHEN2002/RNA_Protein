@@ -5,11 +5,13 @@ import pandas as pd
 import scipy.sparse as sp
 import sys
 
-def preprocss_rna(data, species, vocab_temp):
+def preprocss_rna(data, species, vocab_temp, human_mouse_align=None):
     """Preprocess RNA data."""
     sc.pp.filter_genes(data, min_counts=10)
     sc.pp.filter_cells(data, min_counts=200)
     if species == "mouse":
+        if human_mouse_align is None:
+            raise ValueError("human_mouse_align is required for mouse RNA data")
         data.var = data.var.rename(index=human_mouse_align)
         data.var_names = data.var.index
     rna_name = data.var.index.tolist()
@@ -66,11 +68,24 @@ def check_adata_x(adata):
         print("adata.X contains negative values or float values, which may cause problems in the downstream analysis.")
         sys.exit()
 
-def our_step_preporcess(adata, adata_protein, species, vocab_temp, adt_token_dict, adt_align_dict):
+def our_step_preporcess(
+    adata,
+    adata_protein,
+    species,
+    vocab_temp,
+    adt_token_dict,
+    adt_align_dict,
+    human_mouse_align=None,
+):
     """Perform preprocessing steps for RNA and ADT data."""
     check_adata_x(adata)
     check_adata_x(adata_protein)
-    rna_data_pre = preprocss_rna(adata, species=species, vocab_temp=vocab_temp)
+    rna_data_pre = preprocss_rna(
+        adata,
+        species=species,
+        vocab_temp=vocab_temp,
+        human_mouse_align=human_mouse_align,
+    )
     adt_data_pre = preprocss_adt(adata_protein, species=species, adt_token_dict=adt_token_dict, adt_align_dict=adt_align_dict)
     common_obs = rna_data_pre.obs_names.intersection(adt_data_pre.obs_names)
     rna_data_pre = rna_data_pre[common_obs]

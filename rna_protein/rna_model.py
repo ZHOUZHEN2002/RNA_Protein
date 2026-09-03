@@ -22,8 +22,8 @@ except ImportError:
     warnings.warn("flash_attn is not installed")
     flash_attn_available = False
 
-from .dsbn import DomainSpecificBatchNorm1d
-from .grad_reverse import grad_reverse
+from scgpt.model.dsbn import DomainSpecificBatchNorm1d
+from scgpt.model.grad_reverse import grad_reverse
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 HUMAN_PRIOR_PATH = PROJECT_ROOT / "prior_knowledge" / "final_human_prior_knwo.npy"

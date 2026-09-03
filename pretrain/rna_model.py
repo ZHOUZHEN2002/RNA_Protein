@@ -15,8 +15,8 @@ from torch.autograd import Function
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-HUMAN_PRIOR_PATH = PROJECT_ROOT / "final_human_prior_knwo.npy"
-MOUSE_PRIOR_PATH = PROJECT_ROOT / "final_mouse_prior_knwo.npy"
+HUMAN_PRIOR_PATH = PROJECT_ROOT / "prior_knowledge" / "final_human_prior_knwo.npy"
+MOUSE_PRIOR_PATH = PROJECT_ROOT / "prior_knowledge" / "final_mouse_prior_knwo.npy"
 
 try:
     from flash_attn.flash_attention import FlashMHA

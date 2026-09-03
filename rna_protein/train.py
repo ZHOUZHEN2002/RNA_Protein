@@ -4,8 +4,14 @@ import torch.distributed as dist
 import time
 import warnings
 import logging
+from torch.utils.data import DataLoader
 
 logger = logging.getLogger(__name__)
+
+CLS = False
+CCE = False
+INPUT_BATCH_LABELS = False
+do_sample_in_train = False
 
 def train(model: nn.Module, loader: DataLoader, config, device, optimizer, scheduler, scaler, criterion, criterion_quantile, vocab, pad_token, mask_value):
     """Train the model for one epoch."""
@@ -28,11 +34,13 @@ def train(model: nn.Module, loader: DataLoader, config, device, optimizer, sched
         adt_data = torch.arange(0, adt_values.shape[1], device=adt_values.device).repeat(adt_values.shape[0], 1)
 
         with torch.cuda.amp.autocast(enabled=config.amp):
-            output_dict, transformer_out = model.module.rna_model(
+            output_dict, adt_outputs = model(
                 input_gene_ids,
                 input_values,
                 species_values,
-                src_key_padding_mask=src_key_padding_mask,
+                src_key_padding_mask,
+                adt_data,
+                adt_values,
                 batch_labels=None if INPUT_BATCH_LABELS or config.DSBN else None,
                 CLS=CLS,
                 CCE=CCE,
@@ -40,13 +48,14 @@ def train(model: nn.Module, loader: DataLoader, config, device, optimizer, sched
                 ECS=config.ecs_thres > 0,
                 do_sample=do_sample_in_train,
             )
-            adt_embeddings, adt_to_out, adt_to_out_quantiles, adt_gene_atten, labels_adt_data, adt_mask = model.module.adt_model(
-                adt_data,
-                transformer_out,
-                src_key_padding_mask,
-                adt_values,
-                output_atten=False
-            )
+            (
+                adt_embeddings,
+                adt_to_out,
+                adt_to_out_quantiles,
+                adt_gene_atten,
+                labels_adt_data,
+                adt_mask,
+            ) = adt_outputs
             masked_positions = input_values.eq(mask_value)
             loss_weights = {"mlm": 0.2, "adt_mse": 0.6, "adt_quantile": 0.2}
             loss_mlm = loss_weights["mlm"] * criterion(output_dict["mlm_output"], target_values, masked_positions)

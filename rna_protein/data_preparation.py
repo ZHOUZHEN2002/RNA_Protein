@@ -6,6 +6,15 @@ from scgpt.preprocess import Preprocessor
 from scgpt import SubsetsBatchSampler
 import numpy as np
 import os
+import scipy.sparse as sp
+from typing import Dict
+
+
+def _adt_values_tensor(adata_protein):
+    values = adata_protein.X
+    if sp.issparse(values):
+        values = values.toarray()
+    return torch.as_tensor(np.asarray(values), dtype=torch.float32)
 
 class SeqDataset(Dataset):
     """Dataset class for sequence data."""
@@ -34,7 +43,7 @@ def prepare_data_mouse(tokenized_train, mask_ratio, mask_value, pad_value, adata
         "gene_ids": input_gene_ids_train,
         "values": input_values_train,
         "target_values": target_values_train,
-        "adt_values": torch.tensor(adata_protein.X, dtype=torch.float32),
+        "adt_values": _adt_values_tensor(adata_protein),
         "species_values": torch.ones_like(target_values_train).to(input_gene_ids_train.dtype),
     }
     return train_data_pt
@@ -55,12 +64,20 @@ def prepare_data_human(tokenized_train, mask_ratio, mask_value, pad_value, adata
         "gene_ids": input_gene_ids_train,
         "values": input_values_train,
         "target_values": target_values_train,
-        "adt_values": torch.tensor(adata_protein.X, dtype=torch.float32),
+        "adt_values": _adt_values_tensor(adata_protein),
         "species_values": torch.zeros_like(target_values_train).to(input_gene_ids_train.dtype),
     }
     return train_data_pt
 
-def prepare_dataloader(data_pt, batch_size, shuffle=False, intra_domain_shuffle=False, drop_last=False, num_workers=0):
+def prepare_dataloader(
+    data_pt,
+    batch_size,
+    shuffle=False,
+    intra_domain_shuffle=False,
+    drop_last=False,
+    num_workers=0,
+    per_seq_batch_sample=False,
+):
     """Prepare a DataLoader for training."""
     if num_workers == 0:
         num_workers = min(len(os.sched_getaffinity(0)), batch_size // 2)

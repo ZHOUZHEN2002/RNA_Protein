@@ -1,0 +1,8 @@
+# Example only. Replace these rows with a complete, curated annotation set for training.
+feature_type	feature_id	subcellular_location
+gene	CD74	endoplasmic reticulum
+gene	CD74	plasma membrane
+gene	LMNA	nuclear lamina
+protein	CD19	plasma membrane
+protein	CD59	plasma membrane
+protein	CD74	plasma membrane

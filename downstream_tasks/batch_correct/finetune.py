@@ -20,13 +20,22 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 TOKEN_DIR = PROJECT_ROOT / "token_dict"
 DEFAULT_MODEL_DIR = PROJECT_ROOT / "pretrained_models" / "pbmc_model"
 sys.path.insert(0, str(PROJECT_ROOT))
+from subcellular_location import (
+    add_subcellular_location_arguments,
+    configure_model_location_embeddings,
+    ensure_location_artifacts_absent,
+    load_component_state_dict,
+    resolve_location_annotation_file,
+    save_location_artifacts,
+)
 
 
 def find_model_checkpoint(model_dir):
     model_dir = Path(model_dir)
-    preferred = model_dir / "model.pt"
-    if preferred.is_file():
-        return preferred
+    for filename in ("model.pt", "best_model.pt"):
+        preferred = model_dir / filename
+        if preferred.is_file():
+            return preferred
     candidates = sorted(model_dir.glob("*.pt"))
     if len(candidates) == 1:
         return candidates[0]
@@ -35,6 +44,35 @@ def find_model_checkpoint(model_dir):
     raise RuntimeError(
         f"Multiple model checkpoints found in {model_dir}; rename the intended file to model.pt"
     )
+
+
+def write_json_artifact(path, payload):
+    path = Path(path)
+    if path.exists():
+        with path.open("r", encoding="utf-8") as handle:
+            existing = json.load(handle)
+        if existing != payload:
+            raise FileExistsError(
+                f"Refusing to overwrite incompatible metadata at {path}; "
+                "choose a different --save_dir"
+            )
+        return
+    path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+
+def save_model_metadata(output_directory, vocabulary, model_args):
+    output_directory = Path(output_directory)
+    token_to_index = {
+        str(token): int(index)
+        for token, index in sorted(
+            vocabulary.get_stoi().items(), key=lambda item: item[1]
+        )
+    }
+    write_json_artifact(output_directory / "args.json", model_args)
+    write_json_artifact(output_directory / "vocab.json", token_to_index)
 
 
 def masked_mse_loss(
@@ -244,11 +282,28 @@ if __name__ == "__main__":
     parser.add_argument("--batch_size", type=int, default=15)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--local_rank", type=int, default=0)
+    add_subcellular_location_arguments(parser)
     args = parser.parse_args()
-    Path(args.save_dir).mkdir(parents=True, exist_ok=True)
 
     if args.mode == "eval" and args.load_model is None:
         parser.error("--load_model is required for evaluation mode")
+    save_dir = Path(args.save_dir).expanduser().resolve()
+    if args.load_model is not None:
+        source_model_dir = Path(args.load_model).expanduser().resolve()
+        if save_dir == source_model_dir:
+            parser.error(
+                "--save_dir must differ from --load_model so source checkpoint "
+                "artifacts are not overwritten"
+            )
+    save_dir.mkdir(parents=True, exist_ok=True)
+    args.save_dir = str(save_dir)
+
+    location_annotation_file = resolve_location_annotation_file(
+        args.subcellular_location_file,
+        args.load_model,
+    )
+    if location_annotation_file is None:
+        ensure_location_artifacts_absent(save_dir)
 
     config = {
         "seed": args.seed,
@@ -360,21 +415,50 @@ if __name__ == "__main__":
         explicit_zero_prob=False, use_fast_transformer=config["fast_transformer"], pre_norm=config["pre_norm"]
     )
 
-    if args.load_model:
-        try:
-            if args.mode == "train":
-                model.load_state_dict(torch.load(model_file))
-            else:
-                rna_model_state_dict = {k[len('module.rna_model.'):]: v for k, v in torch.load(model_file, map_location=device).items() if k.startswith('module.rna_model')}
-                model.load_state_dict(rna_model_state_dict)
+    location_artifacts = None
+    if location_annotation_file is not None:
+        location_artifacts = configure_model_location_embeddings(
+            location_annotation_file,
+            gene_model=model,
+            gene_vocabulary=vocab,
+            fusion_scale=args.location_embedding_scale,
+            init_std=args.location_init_std,
+            max_locations_per_feature=args.max_locations_per_feature,
+        )
 
-            print(f"Loaded model from {model_file}")
-        except:
-            model_dict = model.state_dict()
-            pretrained_dict = torch.load(model_file, map_location=device)
-            pretrained_dict = {k: v for k, v in pretrained_dict.items() if k in model_dict and v.shape == model_dict[k].shape}
-            model_dict.update(pretrained_dict)
-            model.load_state_dict(model_dict)
+    if args.load_model:
+        checkpoint = torch.load(model_file, map_location=device)
+        load_component_state_dict(
+            model,
+            checkpoint,
+            "rna_model",
+            allow_partial=args.mode == "train",
+            allow_legacy_location=args.subcellular_location_file is not None,
+        )
+        print(f"Loaded model from {model_file}")
+
+    if args.mode == "train":
+        save_model_metadata(
+            args.save_dir,
+            vocab,
+            {
+                "embsize": embsize,
+                "nheads": nhead,
+                "d_hid": d_hid,
+                "nlayers": nlayers,
+                "n_layers_cls": n_layers_cls,
+            },
+        )
+
+    if location_artifacts is not None:
+        annotations, location_indices = location_artifacts
+        save_location_artifacts(
+            annotations,
+            location_indices,
+            args.save_dir,
+            fusion_scale=args.location_embedding_scale,
+            init_std=args.location_init_std,
+        )
 
 
     model.to(device)
@@ -385,6 +469,8 @@ if __name__ == "__main__":
     if args.mode == "train":
         for epoch in range(1, args.epochs + 1):
             train(model, train_loader, device, vocab, "<pad>", optimizer, scaler, config)
-            torch.save(model.state_dict(), f"{args.save_dir}/{epoch}_pretrain_model.pt")
+            state_dict = model.state_dict()
+            torch.save(state_dict, f"{args.save_dir}/{epoch}_pretrain_model.pt")
+            torch.save(state_dict, Path(args.save_dir) / "model.pt")
     else:
         evaluate(model, train_loader, device, vocab, "<pad>", args.save_dir)

@@ -13,19 +13,30 @@ from torch.utils.data import Dataset, DataLoader
 from scgpt.tokenizer import tokenize_and_pad_batch, random_mask_value
 from scgpt.tokenizer.gene_tokenizer import GeneVocab
 from scgpt.preprocess import Preprocessor
+from scgpt.utils import set_seed
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 TOKEN_DIR = PROJECT_ROOT / "token_dict"
 EXAMPLE_DATA_DIR = PROJECT_ROOT / "example_data" / "cell_type_annotation"
 DEFAULT_MODEL_DIR = PROJECT_ROOT / "pretrained_models" / "base_model"
 sys.path.insert(0, str(PROJECT_ROOT))
+from subcellular_location import (
+    add_subcellular_location_arguments,
+    checkpoint_contains_component,
+    configure_model_location_embeddings,
+    ensure_location_artifacts_absent,
+    load_component_state_dict,
+    resolve_location_annotation_file,
+    save_location_artifacts,
+)
 
 
 def find_model_checkpoint(model_dir):
     model_dir = Path(model_dir)
-    preferred = model_dir / "model.pt"
-    if preferred.is_file():
-        return preferred
+    for filename in ("model.pt", "best_model.pt"):
+        preferred = model_dir / filename
+        if preferred.is_file():
+            return preferred
     candidates = sorted(model_dir.glob("*.pt"))
     if len(candidates) == 1:
         return candidates[0]
@@ -34,6 +45,35 @@ def find_model_checkpoint(model_dir):
     raise RuntimeError(
         f"Multiple model checkpoints found in {model_dir}; rename the intended file to model.pt"
     )
+
+
+def write_json_artifact(path, payload):
+    path = Path(path)
+    if path.exists():
+        with path.open("r", encoding="utf-8") as handle:
+            existing = json.load(handle)
+        if existing != payload:
+            raise FileExistsError(
+                f"Refusing to overwrite incompatible metadata at {path}; "
+                "choose a different --save_dir"
+            )
+        return
+    path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+
+def save_model_metadata(output_directory, vocabulary, model_args):
+    output_directory = Path(output_directory)
+    token_to_index = {
+        str(token): int(index)
+        for token, index in sorted(
+            vocabulary.get_stoi().items(), key=lambda item: item[1]
+        )
+    }
+    write_json_artifact(output_directory / "args.json", model_args)
+    write_json_artifact(output_directory / "vocab.json", token_to_index)
 
 
 def read_json_file(file_path):
@@ -211,7 +251,9 @@ def train(model, loader):
                 adt_values,
                 output_atten=False
             )
-            loss = criterion_cls(celltype_mlp(adt_embeddings[:, -1, :]), celltype_labels)
+            loss = criterion_cls(
+                model.celltype_head(adt_embeddings[:, -1, :]), celltype_labels
+            )
         model.zero_grad()
         scaler.scale(loss).backward()
         scaler.unscale_(optimizer)
@@ -264,7 +306,7 @@ def test(model, loader):
                     adt_values,
                     output_atten=False
                 )
-                output_values = celltype_mlp(adt_embeddings[:, -1, :])
+                output_values = model.celltype_head(adt_embeddings[:, -1, :])
                 loss = criterion_cls(output_values, celltype_labels)
             total_loss += loss.item()
             preds = output_values.argmax(1).cpu().numpy()
@@ -279,18 +321,19 @@ class Config:
             setattr(self, key, value)
 
 class CombinedModel(nn.Module):
-    def __init__(self, main_model, sub_model):
+    def __init__(self, main_model, sub_model, celltype_head):
         super(CombinedModel, self).__init__()
         self.rna_model = main_model
         self.adt_model = sub_model
+        self.celltype_head = celltype_head
 
     def forward(self, x):
         pass
 
 class Identity_Celltype(nn.Module):
-    def __init__(self, dropout=0., h_dim=100, out_dim=10):
+    def __init__(self, in_dim=512, dropout=0., h_dim=100, out_dim=10):
         super(Identity_Celltype, self).__init__()
-        self.fc1 = nn.Linear(in_features=512, out_features=h_dim, bias=True)
+        self.fc1 = nn.Linear(in_features=in_dim, out_features=h_dim, bias=True)
         self.act1 = nn.ReLU()
         self.dropout1 = nn.Dropout(dropout)
         self.fc2 = nn.Linear(in_features=h_dim, out_features=out_dim, bias=True)
@@ -314,7 +357,33 @@ if __name__ == "__main__":
     parser.add_argument("--epochs", type=int, default=40, help="Number of training epochs")
     parser.add_argument("--batch_size", type=int, default=26, help="Batch size for training")
     parser.add_argument("--lr", type=float, default=1e-4, help="Learning rate")
+    parser.add_argument("--seed", type=int, default=0, help="Random seed")
+    add_subcellular_location_arguments(parser)
     args = parser.parse_args()
+    if not args.load_model:
+        parser.error(
+            "--load_model is required because the cell-type annotation entry "
+            "point fine-tunes a pre-trained RNA-protein model"
+        )
+    set_seed(args.seed)
+
+    save_dir = Path(args.save_dir).expanduser().resolve()
+    if args.load_model is not None:
+        source_model_dir = Path(args.load_model).expanduser().resolve()
+        if save_dir == source_model_dir:
+            parser.error(
+                "--save_dir must differ from --load_model so source checkpoint "
+                "artifacts are not overwritten"
+            )
+    save_dir.mkdir(parents=True, exist_ok=True)
+    args.save_dir = str(save_dir)
+
+    location_annotation_file = resolve_location_annotation_file(
+        args.subcellular_location_file,
+        args.load_model,
+    )
+    if location_annotation_file is None:
+        ensure_location_artifacts_absent(save_dir)
 
     vocab_temp = read_json_file(TOKEN_DIR / "vocab.json")
     human_mouse_align = read_pickle_file(TOKEN_DIR / "human_mouse_align.pickle")
@@ -322,7 +391,7 @@ if __name__ == "__main__":
     adt_align_dict = read_pickle_file(TOKEN_DIR / "csp_align_dict.pickle")
 
     hyperparameter_defaults = dict(
-        seed=0,
+        seed=args.seed,
         dataset_name="ms",
         do_train=True,
         load_model=args.load_model,
@@ -385,8 +454,6 @@ if __name__ == "__main__":
         pad_value = -2
         n_input_bins = n_bins
 
-    save_dir = Path(args.save_dir)
-    save_dir.mkdir(parents=True, exist_ok=True)
     print(f"save to {save_dir}")
 
     if config.load_model:
@@ -412,11 +479,11 @@ if __name__ == "__main__":
     ntokens = len(vocab) if vocab else 0
     model = TransformerModel(
         ntokens,
-        config.layer_size,
-        config.nhead,
-        config.layer_size,
-        config.nlayers,
-        nlayers_cls=3,
+        embsize,
+        nhead,
+        d_hid,
+        nlayers,
+        nlayers_cls=n_layers_cls,
         n_cls=1 if CLS else 1,
         vocab=vocab,
         dropout=config.dropout,
@@ -437,33 +504,71 @@ if __name__ == "__main__":
         fast_transformer_backend="flash",
         pre_norm=config.pre_norm,
     )
-    if config.load_model:
-        try:
-            rna_model_state_dict = {
-                k[len('module.rna_model.'):]: v for k, v in torch.load(model_file, map_location=device).items() if k.startswith('module.rna_model')
-            }
-            model.load_state_dict(rna_model_state_dict)
-            print(f"Loading all model params from {model_file}")
-        except:
-            model_dict = model.state_dict()
-            pretrained_dict = torch.load(model_file, map_location=device)
-            pretrained_dict = {k: v for k, v in pretrained_dict.items() if k in model_dict and v.shape == model_dict[k].shape}
-            model_dict.update(pretrained_dict)
-            model.load_state_dict(model_dict)
-
     adt_model = BLIP_Pretrain(num_tokens2=387, adt_max_seq_len=387)
-    adt_model_state_dict = {
-        k[len('module.adt_model.'):]: v for k, v in torch.load(model_file, map_location=device).items() if k.startswith('module.adt_model')
-    }
-    adt_model.load_state_dict(adt_model_state_dict)
+    location_artifacts = None
+    if location_annotation_file is not None:
+        location_artifacts = configure_model_location_embeddings(
+            location_annotation_file,
+            gene_model=model,
+            gene_vocabulary=vocab,
+            protein_model=adt_model,
+            protein_vocabulary=adt_token_dict,
+            fusion_scale=args.location_embedding_scale,
+            init_std=args.location_init_std,
+            max_locations_per_feature=args.max_locations_per_feature,
+        )
 
-    model = CombinedModel(model, adt_model)
-    model.to(device)
+    checkpoint = None
+    if config.load_model:
+        checkpoint = torch.load(model_file, map_location=device)
+        restoring_celltype_checkpoint = checkpoint_contains_component(
+            checkpoint, "celltype_head"
+        )
+        load_component_state_dict(
+            model,
+            checkpoint,
+            "rna_model",
+            allow_partial=not restoring_celltype_checkpoint,
+            allow_legacy_location=args.subcellular_location_file is not None,
+        )
+        if checkpoint_contains_component(checkpoint, "adt_model"):
+            load_component_state_dict(
+                adt_model,
+                checkpoint,
+                "adt_model",
+                allow_partial=not restoring_celltype_checkpoint,
+                allow_legacy_location=args.subcellular_location_file is not None,
+            )
+        elif restoring_celltype_checkpoint:
+            raise RuntimeError(
+                "Cell-type checkpoint contains a trained classification head "
+                "but no ADT backbone"
+            )
+        else:
+            print("Checkpoint has no ADT component; initializing the ADT model from scratch")
+        print(f"Loaded model from {model_file}")
 
-    criterion_cls = nn.CrossEntropyLoss()
-    optimizer = torch.optim.Adam(model.parameters(), lr=config.lr, eps=1e-4 if config.amp else 1e-8)
-    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, 1, gamma=config.schedule_ratio)
-    scaler = torch.cuda.amp.GradScaler(enabled=config.amp)
+    save_model_metadata(
+        save_dir,
+        vocab,
+        {
+            "embsize": embsize,
+            "nheads": nhead,
+            "d_hid": d_hid,
+            "nlayers": nlayers,
+            "n_layers_cls": n_layers_cls,
+        },
+    )
+
+    if location_artifacts is not None:
+        annotations, location_indices = location_artifacts
+        save_location_artifacts(
+            annotations,
+            location_indices,
+            save_dir,
+            fusion_scale=args.location_embedding_scale,
+            init_std=args.location_init_std,
+        )
 
     adata = sc.read_h5ad(args.train_gene_file)
     adata_protein = sc.read_h5ad(args.train_protein_file)
@@ -475,8 +580,18 @@ if __name__ == "__main__":
     gene_ids_in_vocab = np.array(adata.var["id_in_vocab"])
     print(f"match {np.sum(gene_ids_in_vocab >= 0)}/{len(gene_ids_in_vocab)} genes in vocabulary of size {len(vocab)}.")
     adata = adata[:, adata.var["id_in_vocab"] >= 0]
-    celltype_id_labels = adata.obs["celltype.l2"].astype("category").cat.codes.values
-    num_types = len(np.unique(celltype_id_labels))
+    if adata.obs["celltype.l2"].isna().any():
+        raise ValueError("Training data contains missing celltype.l2 labels")
+    train_celltypes = pd.Categorical(
+        adata.obs["celltype.l2"]
+    ).remove_unused_categories()
+    celltype_categories = list(train_celltypes.categories)
+    celltype_id_labels = train_celltypes.codes
+    num_types = len(celltype_categories)
+    write_json_artifact(
+        save_dir / "cell_types.json",
+        {"cell_types": [str(value) for value in celltype_categories]},
+    )
     adata.obs["celltype_id"] = celltype_id_labels
     celltypes_labels = np.array(adata.obs["celltype_id"].tolist())
     preprocessor = Preprocessor(
@@ -533,8 +648,20 @@ if __name__ == "__main__":
     gene_ids_in_vocab = np.array(adata.var["id_in_vocab"])
     print(f"match {np.sum(gene_ids_in_vocab >= 0)}/{len(gene_ids_in_vocab)} genes in vocabulary of size {len(vocab)}.")
     adata = adata[:, adata.var["id_in_vocab"] >= 0]
-    celltype_id_labels = adata.obs["celltype.l2"].astype("category").cat.codes.values
-    num_types = len(np.unique(celltype_id_labels))
+    if adata.obs["celltype.l2"].isna().any():
+        raise ValueError("Test data contains missing celltype.l2 labels")
+    test_celltypes = pd.Categorical(
+        adata.obs["celltype.l2"], categories=celltype_categories
+    )
+    celltype_id_labels = test_celltypes.codes
+    if np.any(celltype_id_labels < 0):
+        unknown_celltypes = sorted(
+            {str(value) for value in adata.obs["celltype.l2"][celltype_id_labels < 0]}
+        )
+        raise ValueError(
+            "Test data contains cell types absent from the training labels: "
+            + ", ".join(unknown_celltypes)
+        )
     adata.obs["celltype_id"] = celltype_id_labels
     celltypes_labels = np.array(adata.obs["celltype_id"].tolist())
     preprocessor(adata, batch_key=None)
@@ -568,14 +695,54 @@ if __name__ == "__main__":
         drop_last=False,
     )
 
-    celltype_mlp = Identity_Celltype(dropout=0., h_dim=256, out_dim=num_types).to(device)
+    celltype_mlp = Identity_Celltype(
+        in_dim=adt_model.adt_model.token_emb.embedding_dim,
+        dropout=0.0,
+        h_dim=256,
+        out_dim=num_types,
+    )
+    if checkpoint is not None and checkpoint_contains_component(
+        checkpoint, "celltype_head"
+    ):
+        source_labels_file = model_dir / "cell_types.json"
+        if not source_labels_file.is_file():
+            raise FileNotFoundError(
+                "Checkpoint contains a cell-type head but cell_types.json is "
+                f"missing from {model_dir}"
+            )
+        source_labels = read_json_file(source_labels_file).get("cell_types")
+        current_labels = [str(value) for value in celltype_categories]
+        if source_labels != current_labels:
+            raise ValueError(
+                "Checkpoint cell_types.json does not match the current training "
+                "label order"
+            )
+        load_component_state_dict(
+            celltype_mlp, checkpoint, "celltype_head", allow_partial=False
+        )
+
+    model = CombinedModel(model, adt_model, celltype_mlp)
+    model.to(device)
+
+    criterion_cls = nn.CrossEntropyLoss()
+    optimizer = torch.optim.Adam(
+        model.parameters(),
+        lr=config.lr,
+        eps=1e-4 if config.amp else 1e-8,
+    )
+    scheduler = torch.optim.lr_scheduler.StepLR(
+        optimizer, 1, gamma=config.schedule_ratio
+    )
+    scaler = torch.cuda.amp.GradScaler(enabled=config.amp)
 
     for epoch in range(1, config.epochs + 1):
         if config.do_train:
             train(model, loader=train_loader)
             predictions, embs = test(model, loader=test_loader)
             name = f"{save_dir}/{epoch}finetune_model.pt"
-            torch.save(model.state_dict(), name)
+            state_dict = model.state_dict()
+            torch.save(state_dict, name)
+            torch.save(state_dict, save_dir / "model.pt")
             name = f"{save_dir}/{epoch}predictions.npy"
             np.save(name, predictions)
             name = f"{save_dir}/{epoch}embs.pt"
