@@ -1,0 +1,51 @@
+# Python and notebook caches
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.pytest_cache/
+.mypy_cache/
+
+# Local environments and editor files
+.env
+.venv/
+venv/
+.idea/
+.vscode/
+
+# Logs and temporary outputs
+*.log
+nohup.out
+*.partial.*
+results/
+outputs/
+checkpoints/
+pretrained_models/
+data/
+
+# Large model, data, and generated-result formats
+*.pt
+*.pth
+*.ckpt
+*.h5ad
+*.h5mu
+*.h5
+*.loom
+*.mtx
+*.tar
+*.tar.gz
+*.npy
+*.npz
+*.safetensors
+*.bin
+*.parquet
+*.rds
+*.RData
+*.zarr/
+*.pkl
+*.pickle
+*.pdf
+*.png
+*.svg
+
+# Keep the small alignment dictionaries committed deliberately.
+!token_dict/*.pickle
